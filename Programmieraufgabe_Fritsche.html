@@ -1,0 +1,675 @@
+
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8" />
+<title>Median-Kreis-Konstruktion</title>
+<style>
+  :root {
+    --bg: #f4f4f4;
+    --fg: #222;
+    --muted: #666;
+    --accent: #0d6efd;
+    --ok: #2a9d8f;
+    --warn: #e76f51;
+    --line: #999;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--fg);
+    margin: 0;
+    padding: 20px;
+  }
+  h2 { margin: 0 0 10px; }
+  .row {
+    display: flex;
+    gap: 16px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .controls {
+    background: white;
+    border: 1px solid #ddd;
+    padding: 10px 12px;
+    border-radius: 8px;
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  label { color: var(--muted); }
+  input[type="number"] {
+    width: 80px;
+    padding: 4px 6px;
+  }
+  select, button {
+    padding: 6px 10px;
+    border-radius: 6px;
+    border: 1px solid #bbb;
+    background: #fff;
+    cursor: pointer;
+  }
+  button.primary {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
+  }
+  button.danger {
+    background: var(--warn);
+    color: white;
+    border-color: var(--warn);
+  }
+  button:disabled { opacity: 0.6; cursor: not-allowed; }
+  canvas {
+    display: block;
+    background: white;
+    border: 1px solid #999;
+    border-radius: 8px;
+    margin-top: 10px;
+    touch-action: none; /* disable browser gestures so pointer events work reliably */
+  }
+  .hint {
+    font-size: 0.95rem;
+    color: var(--muted);
+    margin: 6px 0 0;
+  }
+  .legend {
+    display: inline-flex;
+    gap: 10px;
+    align-items: center;
+    margin-left: 6px;
+  }
+  .dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    display: inline-block; vertical-align: middle;
+    border: 1px solid #0002;
+  }
+  .dot.a { background: red; }
+  .dot.b { background: orange; }
+  .dot.c { background: purple; }
+</style>
+</head>
+<body>
+
+<h2>Median-Kreis-Konstruktion</h2>
+
+<div class="row">
+  <div class="controls">
+    <label for="count">Zufällige Punkte:</label>
+    <input type="number" id="count" min="5" max="31" step="2" value="9" />
+    <button id="btnNew">Neu</button>
+
+    <label for="tool">Bearbeiten:</label>
+    <select id="tool">
+      <option value="add">Hinzufügen</option>
+      <option value="move" selected>Verschieben</option>
+      <option value="delete">Löschen</option>
+    </select>
+    <button id="btnClear" class="danger">Alle löschen</button>
+
+    <button id="btnStart" class="primary">Start</button>
+
+    <span class="legend">
+      <span class="dot a"></span> A
+      <span class="dot b"></span> B
+      <span class="dot c"></span> C
+    </span>
+  </div>
+</div>
+
+<canvas id="canvas" width="800" height="600"></canvas>
+<p class="hint">
+  <strong>Bearbeiten (außerhalb der Animation):</strong>
+  <em>Hinzufügen</em> = Klick. <em>Verschieben</em> = Punkt ziehen (Tipp: <kbd>Shift</kbd>+Klick fügt auch im Verschiebe-Modus hinzu).
+  <em>Löschen</em> = Klick auf Punkt (oder Rechtsklick auf Punkt).<br/>
+  <strong>Ergebnis:</strong> Kreis geht durch genau 3 Punkte und enthält genau die Hälfte der restlichen Punkte. Die Suche wird animiert (Sweep → Rotation → Mittelsenkrechte → Center-Suche).
+</p>
+
+<script>
+// =====================================================
+// Configuration / constants
+// =====================================================
+const SWEEP_SPEED  = 1.5;    // sweep line speed in px per frame
+const ROTATE_SPEED = 0.003;  // rotation speed in radians per frame
+const MOVE_SPEED   = 0.6;    // parametric step along the perpendicular bisector
+const EPS          = 1.4;    // tolerance to consider a point "on the circle"
+
+// =====================================================
+// Canvas and UI setup
+// =====================================================
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+
+const inputCount = document.getElementById('count');
+const btnNew = document.getElementById('btnNew');
+const btnClear = document.getElementById('btnClear');
+const btnStart = document.getElementById('btnStart');
+const toolSel = document.getElementById('tool');
+
+// Points and construction state
+let points = [];
+let A = null, B = null, C = null;      // three points lying on the final circle
+let phase = 'idle';                    // 'idle' | 'sweep' | 'rotate' | 'move' | 'done'
+
+// Animation-phase variables
+let sweepX = 0;
+let angle = 0;
+let remainingRotation = 0;
+let targetPoint = null;
+
+let bisector = null; // perpendicular bisector of AB
+let circle = null;   // current circle {x, y, r}
+let t = 0;           // parameter to move along bisector
+
+// View transform (scale + translation)
+let view = { scale: 1, tx: 0, ty: 0 };
+
+// Interaction (editing) state
+let dragIndex = -1;
+let dragging = false;
+
+// Static camera lock during the move phase
+let staticViewLocked = false;
+let staticViewBounds = null;
+
+// =====================================================
+// Geometry helpers
+// =====================================================
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+/**
+ * Compute angle (mathematical CCW) from A to P.
+ * Canvas Y-axis is downward, so invert the Y difference.
+ */
+function mathAngle(A, P) {
+  return Math.atan2(-(P.y - A.y), P.x - A.x);
+}
+
+/** Transform setup for drawing */
+function applyView() {
+  ctx.setTransform(view.scale, 0, 0, view.scale, view.tx, view.ty);
+}
+
+/** Clear canvas and apply current view transform */
+function clearAndApplyView() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  applyView();
+}
+
+/** Convert client (mouse/pointer) coordinates to world coordinates */
+function worldFromClient(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const x = clientX - rect.left;
+  const y = clientY - rect.top;
+  const wx = (x - view.tx) / view.scale;
+  const wy = (y - view.ty) / view.scale;
+  return { x: wx, y: wy };
+}
+
+/** Find index of a point within a given radius (world units adjusted for zoom) */
+function findPointAt(wx, wy, radius = 8) {
+  const r = radius / view.scale;
+  for (let i = points.length - 1; i >= 0; i--) {
+    if (Math.hypot(points[i].x - wx, points[i].y - wy) <= r) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/** Compute axis-aligned bounds of the current point set */
+function computePointBounds() {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of points) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+/** Invalidate previously computed solution after edits */
+function invalidateSolution() {
+  if (phase === 'sweep' || phase === 'rotate' || phase === 'move') return; // ignore while animating
+  A = B = C = null;
+  bisector = circle = null;
+  t = 0;
+  staticViewLocked = false;
+  staticViewBounds = null;
+  if (phase === 'done') phase = 'idle';
+}
+
+/** Update cursor according to tool and state */
+function updateCanvasCursor() {
+  const tool = toolSel.value;
+  if (phase === 'sweep' || phase === 'rotate' || phase === 'move') {
+    canvas.style.cursor = 'progress';
+    return;
+  }
+  if (tool === 'add') canvas.style.cursor = 'crosshair';
+  else if (tool === 'move') canvas.style.cursor = dragging ? 'grabbing' : 'grab';
+  else if (tool === 'delete') canvas.style.cursor = 'not-allowed';
+}
+
+// =====================================================
+// Drawing helpers
+// =====================================================
+function drawPoint(p, color = 'black', r = 5) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+/** Main draw function */
+function draw(showCenter = null) {
+  clearAndApplyView();
+
+  // Sweep line (during sweep phase)
+  if (phase === 'sweep') {
+    ctx.strokeStyle = 'gray';
+    ctx.beginPath();
+    ctx.moveTo(sweepX, -10000);
+    ctx.lineTo(sweepX, 10000);
+    ctx.stroke();
+  }
+
+  // Rotating line (during rotate phase)
+  if (phase === 'rotate' && A) {
+    ctx.strokeStyle = 'gray';
+    ctx.beginPath();
+    ctx.moveTo(A.x - 2000 * Math.cos(angle), A.y + 2000 * Math.sin(angle));
+    ctx.lineTo(A.x + 2000 * Math.cos(angle), A.y - 2000 * Math.sin(angle));
+    ctx.stroke();
+  }
+
+  // Perpendicular bisector (if available)
+  if (bisector) {
+    ctx.strokeStyle = 'green';
+    ctx.beginPath();
+    ctx.moveTo(bisector.p1.x, bisector.p1.y);
+    ctx.lineTo(bisector.p2.x, bisector.p2.y);
+    ctx.stroke();
+  }
+
+  // Circle (if available)
+  if (circle) {
+    ctx.strokeStyle = 'blue';
+    ctx.lineWidth = 2 / view.scale; // keep line width stable under zoom
+    ctx.beginPath();
+    ctx.arc(circle.x, circle.y, circle.r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Points (black), and highlight A/B/C
+  for (const p of points) drawPoint(p, 'black', 5 / view.scale);
+  if (A) drawPoint(A, 'red', 8 / view.scale);
+  if (B) drawPoint(B, 'orange', 8 / view.scale);
+  if (C) drawPoint(C, 'purple', 8 / view.scale);
+
+  // Center visualization (optional)
+  if (showCenter) drawPoint(showCenter, 'blue', 6 / view.scale);
+
+  updateCanvasCursor();
+}
+
+// =====================================================
+// Animation phases
+// =====================================================
+
+/** Phase 1: sweep from right to left; the first point hit becomes A */
+function sweep() {
+  // Neutral view during sweep animation
+  view = { scale: 1, tx: 0, ty: 0 };
+  draw();
+
+  for (const p of points) {
+    if (p.x >= sweepX) {
+      A = p;
+      phase = 'rotate';
+      prepareRotation();
+      return;
+    }
+  }
+
+  sweepX -= SWEEP_SPEED;
+  if (sweepX >= -50) {
+    requestAnimationFrame(sweep);
+  } else {
+    // No point found (unlikely) -> stop
+    phase = 'idle';
+    setEditingEnabled(true);
+    draw();
+  }
+}
+
+/** Phase 2: rotate a line around A to find B with minimal CCW angle from 90° */
+function prepareRotation() {
+  const startAngle = Math.PI / 2;
+  let bestDelta = Infinity;
+  targetPoint = null;
+
+  for (const p of points) {
+    if (p === A) continue;
+    const a = mathAngle(A, p);
+    let delta = a - startAngle;
+    while (delta < 0) delta += 2 * Math.PI; // normalize to [0, 2π)
+    if (delta < bestDelta) {
+      bestDelta = delta;
+      targetPoint = p;
+    }
+  }
+
+  angle = startAngle;
+  remainingRotation = bestDelta;
+  requestAnimationFrame(rotate);
+}
+
+function rotate() {
+  view = { scale: 1, tx: 0, ty: 0 };
+  draw();
+
+  if (remainingRotation <= 0) {
+    B = targetPoint;
+    createBisector();
+    t = -300;
+    phase = 'move';
+
+    // Prepare static camera: cache current point bounds
+    staticViewBounds = computePointBounds();
+    staticViewLocked = false; // will be locked in first move frame
+
+    requestAnimationFrame(moveCenter);
+    return;
+  }
+
+  angle += ROTATE_SPEED;
+  remainingRotation -= ROTATE_SPEED;
+  requestAnimationFrame(rotate);
+}
+
+/** Build perpendicular bisector of AB (in parametric form for movement) */
+function createBisector() {
+  const mx = (A.x + B.x) / 2;
+  const my = (A.y + B.y) / 2;
+  const dx = B.x - A.x;
+  const dy = B.y - A.y;
+
+  bisector = {
+    mx, my,
+    nx: -dy,          // normal direction
+    ny: dx,
+    p1: { x: mx - 2000 * (-dy), y: my - 2000 * (dx) },
+    p2: { x: mx + 2000 * (-dy), y: my + 2000 * (dx) }
+  };
+}
+
+/** Phase 4: move center along the bisector until the constraints are met */
+function moveCenter() {
+  // Center moves along the bisector: (mx, my) + t * (nx, ny) * 0.01
+  const center = {
+    x: bisector.mx + t * bisector.nx * 0.01,
+    y: bisector.my + t * bisector.ny * 0.01
+  };
+
+  // Circle with radius to A
+  circle = { x: center.x, y: center.y, r: dist(center, A) };
+
+  // Count inside points and detect a third point on the circle (excluding A/B)
+  let inside = 0;
+  let thirdOnCircle = null;
+  let bestDelta = Infinity;
+
+  for (const p of points) {
+    const d = dist(center, p);
+    const delta = Math.abs(d - circle.r);
+
+    if (delta <= EPS) {
+      if (p !== A && p !== B && delta < bestDelta) {
+        bestDelta = delta;
+        thirdOnCircle = p;
+      }
+      continue; // boundary points are not counted as "inside"
+    }
+
+    if (d < circle.r) inside++;
+  }
+
+  C = thirdOnCircle;
+
+  // Lock the static camera once, in the first move frame
+  if (!staticViewLocked) {
+    const pad = 40;
+    // Expand point bounds by current circle to ensure both are visible
+    const b = { ...staticViewBounds };
+    b.minX = Math.min(b.minX, circle.x - circle.r);
+    b.minY = Math.min(b.minY, circle.y - circle.r);
+    b.maxX = Math.max(b.maxX, circle.x + circle.r);
+    b.maxY = Math.max(b.maxY, circle.y + circle.r);
+    fitSceneBoundsToView(b, pad);
+    staticViewLocked = true;
+  }
+
+  draw(center);
+
+  // Target: exactly half of the remaining points inside
+  // Before C exists: remaining = n - 2; after C exists: remaining = n - 3
+  const n = points.length;
+  const remaining = C ? (n - 3) : (n - 2);
+  const targetInside = Math.floor(remaining / 2);
+
+  // Stop only when a third boundary point exists AND inside count matches
+  if (C && inside === targetInside) {
+    phase = 'done';
+    setEditingEnabled(true);
+    draw(center);
+    return;
+  }
+
+  // Move direction based on inside count
+  if (inside > targetInside) {
+    t += MOVE_SPEED;  // too many inside -> move further out
+  } else if (inside < targetInside) {
+    t -= MOVE_SPEED;  // too few inside -> move back
+  } else {
+    // Equal but no third boundary point yet -> keep moving to hit the boundary
+    t += MOVE_SPEED;
+  }
+
+  requestAnimationFrame(moveCenter);
+}
+
+// =====================================================
+// View fitting (static, one-shot during move phase)
+// =====================================================
+function fitSceneBoundsToView(bounds, pad = 40) {
+  const width  = Math.max(bounds.maxX - bounds.minX, 1e-6);
+  const height = Math.max(bounds.maxY - bounds.minY, 1e-6);
+
+  const scale = Math.min(
+    canvas.width  / (width  + 2 * pad),
+    canvas.height / (height + 2 * pad)
+  );
+
+  view.scale = Math.max(0.1, scale);
+
+  const cx = (bounds.minX + bounds.maxX) / 2;
+  const cy = (bounds.minY + bounds.maxY) / 2;
+
+  view.tx = canvas.width  / 2 - view.scale * cx;
+  view.ty = canvas.height / 2 - view.scale * cy;
+}
+
+// =====================================================
+// Control flow (UI actions)
+// =====================================================
+function start() {
+  if (phase !== 'idle') return;
+
+  // Require at least 5 points and an odd total
+  if (points.length < 5) {
+    alert('Bitte mindestens 5 Punkte setzen (oder zufällig erzeugen).');
+    return;
+  }
+  if (points.length % 2 === 0) {
+    alert('Die Anzahl der Punkte muss ungerade sein (z. B. 5, 7, 9, …).');
+    return;
+  }
+
+  // Reset animation state
+  A = B = C = null;
+  bisector = circle = null;
+  phase = 'sweep';
+  sweepX = canvas.width + 50;
+
+  // Reset static camera lock
+  staticViewLocked = false;
+  staticViewBounds = null;
+
+  // Disable editing during animation
+  setEditingEnabled(false);
+  requestAnimationFrame(sweep);
+}
+
+function resetRandom() {
+  if (phase !== 'idle' && phase !== 'done') return;
+  points = [];
+  A = B = C = null;
+  bisector = circle = null;
+  phase = 'idle';
+
+  // Release static camera
+  staticViewLocked = false;
+  staticViewBounds = null;
+
+  const n = parseInt(inputCount.value, 10);
+  for (let i = 0; i < n; i++) {
+    points.push({
+      x: 100 + Math.random() * 600,
+      y: 100 + Math.random() * 400
+    });
+  }
+
+  view = { scale: 1, tx: 0, ty: 0 };
+  draw();
+}
+
+function clearAll() {
+  if (phase !== 'idle' && phase !== 'done') return;
+  points = [];
+  invalidateSolution();
+  view = { scale: 1, tx: 0, ty: 0 };
+  draw();
+}
+
+function setEditingEnabled(enabled) {
+  inputCount.disabled = !enabled;
+  btnNew.disabled = !enabled;
+  btnClear.disabled = !enabled;
+  toolSel.disabled = !enabled;
+  btnStart.disabled = !enabled ? true : false;
+  updateCanvasCursor();
+}
+
+// =====================================================
+// Interaction (pointer events) - allowed in 'idle' and 'done'
+// =====================================================
+function canEditNow() {
+  return phase === 'idle' || phase === 'done';
+}
+
+function onPointerDown(e) {
+  if (!canEditNow()) return;
+  e.preventDefault();
+
+  const isPrimary = (e.button === 0 || e.button === undefined);
+  const isRightClick = (e.button === 2);
+
+  const { x: wx, y: wy } = worldFromClient(e.clientX, e.clientY);
+  const idx = findPointAt(wx, wy, 10);
+
+  let tool = toolSel.value;
+
+  // Quality-of-life: Shift+Click adds a point even in Move tool
+  if (e.shiftKey) tool = 'add';
+
+  if (tool === 'add' && isPrimary) {
+    invalidateSolution();
+    points.push({ x: wx, y: wy });
+    draw();
+    return;
+  }
+
+  if (tool === 'delete' || isRightClick) {
+    if (idx !== -1) {
+      invalidateSolution();
+      points.splice(idx, 1);
+      draw();
+    }
+    return;
+  }
+
+  if (tool === 'move' && isPrimary) {
+    if (idx !== -1) {
+      dragIndex = idx;
+      dragging = true;
+      updateCanvasCursor();
+    }
+  }
+}
+
+function onPointerMove(e) {
+  if (!canEditNow()) return;
+  if (!dragging || dragIndex < 0) return;
+
+  const { x: wx, y: wy } = worldFromClient(e.clientX, e.clientY);
+  invalidateSolution();
+  points[dragIndex].x = wx;
+  points[dragIndex].y = wy;
+  draw();
+}
+
+function onPointerUp(e) {
+  if (!canEditNow()) return;
+  dragging = false;
+  dragIndex = -1;
+  updateCanvasCursor();
+}
+
+function onContextMenu(e) {
+  // Use our own right-click delete logic
+  e.preventDefault();
+}
+
+// =====================================================
+// Event bindings and init
+// =====================================================
+btnNew.addEventListener('click', resetRandom);
+btnClear.addEventListener('click', clearAll);
+btnStart.addEventListener('click', start);
+
+canvas.addEventListener('pointerdown', onPointerDown);
+canvas.addEventListener('pointermove', onPointerMove);
+canvas.addEventListener('pointerup', onPointerUp);
+canvas.addEventListener('pointerleave', onPointerUp);
+canvas.addEventListener('contextmenu', onContextMenu);
+
+toolSel.addEventListener('change', () => {
+  updateCanvasCursor();
+});
+
+window.addEventListener('resize', () => draw());
+
+// Initial state
+resetRandom();
+setEditingEnabled(true);
+draw();
+
+</script>
+</body>
+</html>
